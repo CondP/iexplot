@@ -353,4 +353,53 @@ def sym2D(d, nfold, center, newhscale, newvscale, plotSym=False):
     else:
         print('Warning: {}-fold symmetry is invalid.'.format(nfold))
         d_sym = d
+
+
+def rebin_nData(d, bin_x=1, bin_y=1, bin_z=1):
+    '''
+    Integer block-binning (downsampling) of a pynData object of any
+    dimensionality (1D/2D/3D). Each logical axis is reduced by an integer
+    factor: adjacent pixels are averaged (intensity integrated), the matching
+    scale is averaged to block centers, and any trailing partial block is
+    dropped. This is GENERAL, not specific to kx-ky maps.
+
+    Convention (matches nData constructor): for 1D data scale['x'] <-> axis0;
+    for 2D/3D data scale['y'] <-> axis0, scale['x'] <-> axis1, scale['z'] <-> axis2.
+
+    Input:
+    d:              nData instance to be downsampled
+    bin_x:          integer binning factor for the 'x' axis
+    bin_y:          integer binning factor for the 'y' axis (2D/3D only)
+    bin_z:          integer binning factor for the 'z' axis (3D only)
+
+    Returns:
+    out:            Downsampled nData instance
+    '''
+    data = np.asarray(d.data, float)
+    ndim = data.ndim
+    axis_map = {'x': 0} if ndim == 1 else {'y': 0, 'x': 1, 'z': 2}
+    factors  = {'x': int(bin_x), 'y': int(bin_y), 'z': int(bin_z)}
+    present  = [ax for ax in ('x', 'y', 'z') if ax in axis_map and axis_map[ax] < ndim]
+    new_scale = {ax: np.asarray(d.scale[ax], float) for ax in present}
+    new_unit  = {ax: d.unit.get(ax, '')            for ax in present}
+    for ax in present:
+        f = factors[ax]
+        if f <= 1:
+            continue
+        a  = axis_map[ax]
+        n  = data.shape[a]
+        nb = n // f
+        if nb == 0:
+            raise ValueError("bin %d too large for axis '%s' (len %d)" % (f, ax, n))
+        sl = [slice(None)] * ndim
+        sl[a] = slice(0, nb * f)
+        data = data[tuple(sl)]
+        new_shape = list(data.shape)
+        new_shape[a:a+1] = [nb, f]
+        data = data.reshape(new_shape).mean(axis=a + 1)
+        new_scale[ax] = new_scale[ax][:nb * f].reshape(nb, f).mean(axis=1)
+    out = nData(data.astype(np.float32))
+    for ax in present:
+        out.updateAx(ax, new_scale[ax], new_unit[ax])
+    return out
     return d_sym

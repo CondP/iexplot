@@ -236,8 +236,13 @@ def _stack_Escale(EA_list,BE=True,**kwargs):
     for n,EA in enumerate(EA_list):
         if 'E_offsets' in kwargs:
             EA.set_E_offset(kwargs['E_offsets'][n])
-        E_scale, E_unit = EA_Escale(EA,BE=True)   
-       
+        # Honour BE. This used to be hardcoded BE=True, so with BE=False the
+        # limits and E_delta were still taken from the (descending) binding
+        # energy scale; np.arange(E_min, E_max, negative_delta) below then
+        # returned an EMPTY array and the whole stack came back with a
+        # zero-length energy axis.
+        E_scale, E_unit = EA_Escale(EA,BE=BE)
+
         if n == 0: 
             E_min = np.min(E_scale)
             E_max = np.max(E_scale)
@@ -256,6 +261,25 @@ def _stack_Escale(EA_list,BE=True,**kwargs):
         E_scale = np.arange(E_min,E_max,E_delta)
 
     return E_scale, E_unit
+
+
+def _interp_E(x_original, values, E_scale):
+    """
+    Linear interpolation of `values` onto E_scale along its LAST axis.
+
+    values = 1D EDC (nE,) or a 2D image (nAngle, nE)
+    Out-of-range points are filled with np.nan, matching the interpn call this
+    replaces. BE scales run descending, so flip to ascending first (both are
+    views, so the flip costs nothing).
+    """
+    x = np.asarray(x_original)
+    if x.size > 1 and x[0] > x[-1]:
+        x = x[::-1]
+        values = values[..., ::-1]
+    f = interpolate.interp1d(x, values, axis=-1, kind='linear',
+                             bounds_error=False, fill_value=np.nan,
+                             assume_sorted=True, copy=False)
+    return f(E_scale)
 
 
 def stack_EAs(EA_list,stack_scale,stack_unit,BE=True, **kwargs):
@@ -294,36 +318,49 @@ def stack_EAs(EA_list,stack_scale,stack_unit,BE=True, **kwargs):
     #defining the angle scale    
     angle_scale = EA_list[0].scale['y']
     
+    n_stack = len(EA_list)
+    stack = None
+
     for i,EA in enumerate(EA_list):
         if 'EA_offset' in kwargs:
             EA.set_E_offset(kwargs['E_offset'][i])
-        
+
         x_original = EA_Escale(EA,BE=BE,**kwargs)[0]
         y_original = EA.scale['y']
-        
+
         #Interpolate the data array
         if kwargs['EDConly']:
-            img = EA.EDC.data
-            interpolator = interpolate.interp1d(x_original, img, kind='linear',bounds_error = False, fill_value = np.nan)
-            img_interp = interpolator(E_scale)      
-        else:   
+            img_interp = _interp_E(x_original, EA.EDC.data, E_scale)
+        elif np.array_equal(y_original, angle_scale):
+            # The angle grid is not being changed (every EA shares the analyzer
+            # scale), so this is a 1D interpolation along energy applied to all
+            # angle rows at once - same numbers as the scattered 2D call below,
+            # several times faster.
+            img_interp = _interp_E(x_original, EA.data, E_scale)
+        else:
             img = EA.data
             new_X, new_Y = np.meshgrid(E_scale, angle_scale)
             points_new = np.stack([new_X.ravel(), new_Y.ravel()], axis=-1)
-    
+
             interpolator = interpolate.interpn(points=(x_original, y_original), values =  np.transpose(img), xi = points_new, method='linear', bounds_error = False, fill_value = np.nan)
             #Interpolated EA data
             img_interp = interpolator.reshape(new_X.shape)
-        
-        # stack the interpolated 
-        if i == 0:
+
+        # stack the interpolated. Write into one preallocated array: growing it
+        # with vstack/dstack inside the loop reallocates and recopies the whole
+        # stack every iteration, which is quadratic in the number of scans.
+        if n_stack == 1:
             stack = img_interp
+            continue
+        if stack is None:
+            shape = ((n_stack,) + img_interp.shape if kwargs['EDConly']
+                     else img_interp.shape + (n_stack,))
+            stack = np.empty(shape, dtype=img_interp.dtype)
+        if kwargs['EDConly']:
+            stack[i] = img_interp
         else:
-            if kwargs['EDConly']:
-                stack = np.vstack((stack,img_interp))
-            else:
-                stack = np.dstack((stack,img_interp))
-    
+            stack[..., i] = img_interp
+
     nd = nData(stack)
     stack_attributes(EA_list,nd)
 
@@ -397,6 +434,102 @@ def kmap_scan_hv(d,wk):
     nData.updateAx(dnew,'z',hv,'hv')
 
     return dnew
+
+def kmap_inplane(d, hv, wk=4.5, thetaX_offset=0.0, thetaY_offset=0.0,
+                 E_offset=0.0, E_unit='BE', n_kx=300, n_ky=300):
+    '''
+    Convert an in-plane angle-map stack into a regular (kx, ky, E) cube.
+
+    Input d type: pynData stack with
+        x: energy  (Binding or Kinetic; unit string decides, 'bind*' => BE)
+        y: thetaY  (slit angle)
+        z: thetaX  (scan / polar angle)
+    so d.data.shape = (nThetaY, nEnergy, nThetaX).
+
+    hv:             photon energy (eV)
+    wk:             work function (eV)
+    thetaX_offset:  polar-angle zero offset (deg)
+    thetaY_offset:  slit-angle zero offset (deg)
+    E_offset:       Fermi-level offset (eV); the input BE axis is taken to be
+                    the true binding energy (hv - KE - wk) shifted by +E_offset,
+                    i.e. the Fermi edge sits at BE = E_offset.  The true kinetic
+                    energy used for the k-conversion is then
+                        KE = (hv + E_offset) - wk - BE
+    E_unit:         output energy axis, 'BE' or 'KE'
+    n_kx, n_ky:     number of points on the regular output k-grid
+
+    Each energy slice is converted at its own kinetic energy: the output grid
+    point (kx, ky) is mapped back to the emission angles
+
+        thetaX = k_to_thetaX(KE_i, kx)
+        thetaY = k_to_thetaY(KE_i, kx, ky)
+
+    and the slice is sampled there on its regular (thetaY, thetaX) grid.  The
+    accessible k-radius therefore shrinks as sqrt(KE_i) with increasing binding
+    energy; points outside it are filled with 0.
+
+    The k-geometry uses theta_to_kx / theta_to_ky / k_to_thetaX / k_to_thetaY
+    and the BE<->KE conversions from ARPES_functions (single source of truth
+    for the physical constants).
+
+    Returns pynData (x: kx, y: ky, z: E).
+    '''
+    E_in   = np.asarray(d.scale['x'], float)           # energy (BE or KE)
+    thetaY = np.asarray(d.scale['y'], float)           # slit
+    thetaX = np.asarray(d.scale['z'], float)           # scan / polar
+    org    = np.asarray(d.data, np.float32)            # (nThetaY, nEnergy, nThetaX)
+    nTY, nE, nTX = org.shape
+
+    in_unit = 'BE' if 'bind' in str(d.unit.get('x', '')).lower() else 'KE'
+    if in_unit == 'BE':
+        BE_axis = E_in;  KE_axis = BE_to_KE(E_in, hv, wk, E_offset)
+    else:
+        KE_axis = E_in;  BE_axis = KE_to_BE(E_in, hv, wk, E_offset)
+    E_out = BE_axis if E_unit == 'BE' else KE_axis
+    E_lab = 'Binding Energy (eV)' if E_unit == 'BE' else 'Kinetic Energy (eV)'
+
+    # true emission angles; the measured intensities belong to these
+    tX = thetaX - thetaX_offset
+    tY = thetaY - thetaY_offset
+
+    # RegularGridInterpolator needs strictly ascending axes
+    iX, iY = np.argsort(tX), np.argsort(tY)
+    tX, tY = tX[iX], tY[iY]
+    org = org[iY][:, :, iX]
+
+    # output grid = bounding box of the largest (highest-KE) sphere
+    KE_ref = float(np.nanmax(KE_axis))
+    TXg, TYg = np.meshgrid(tX, tY)                      # (nTY, nTX)
+    KX_ref = theta_to_kx(KE_ref, TXg)
+    KY_ref = theta_to_ky(KE_ref, TXg, TYg)
+    kx_lin = np.linspace(KX_ref.min(), KX_ref.max(), n_kx)
+    ky_lin = np.linspace(KY_ref.min(), KY_ref.max(), n_ky)
+    KXg, KYg = np.meshgrid(kx_lin, ky_lin)              # (n_ky, n_kx)
+
+    cube = np.full((n_ky, n_kx, nE), np.nan, np.float32)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        for i, KE in enumerate(KE_axis):
+            if not KE > 0:                              # below the vacuum level
+                continue
+            # k -> angle at THIS slice's kinetic energy (helpers return radians)
+            aX = np.degrees(k_to_thetaX(KE, KXg))
+            aY = np.degrees(k_to_thetaY(KE, KXg, KYg))
+            ok = np.isfinite(aX) & np.isfinite(aY)      # |k| beyond the KE_i sphere
+            if not ok.any():
+                continue
+            f = interpolate.RegularGridInterpolator(
+                    (tY, tX), org[:, i, :], method='linear',
+                    bounds_error=False, fill_value=np.nan)
+            pts = np.stack([np.where(ok, aY, tY[0]),
+                            np.where(ok, aX, tX[0])], axis=-1)
+            cube[:, :, i] = np.where(ok, f(pts), np.nan)
+    cube = np.nan_to_num(cube)
+
+    out = nData(cube)
+    out.updateAx('x', kx_lin, 'kx (1/Ang)')
+    out.updateAx('y', ky_lin, 'ky (1/Ang)')
+    out.updateAx('z', E_out,  E_lab)
+    return out
 
 def kmapping_boundaries_slice(EA, V0=10):
     """

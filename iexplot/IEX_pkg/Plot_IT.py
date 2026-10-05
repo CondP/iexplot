@@ -8,6 +8,9 @@ from iexplot.utilities import _shortlist
 from pyimagetool import tools, RegularDataArray
 import pyimagetool.cmaps.CMap
 
+from iexplot.IEX_pkg.supertools import supertools, save_ra
+from iexplot.IEX_pkg.cubeslicer import cubeslicer
+
 
 
 def imagetool_cmaps(key=None,**kwargs):
@@ -56,7 +59,7 @@ def pynData_to_ra(d):
         scaleArray = (d.scale['x'],d.scale['y'],d.scale['z'])
         unitArray = (d.unit['x'],d.unit['y'],d.unit['z'])
         delta = (scaleArray[0][1]-scaleArray[0][0],scaleArray[1][1]-scaleArray[1][0],scaleArray[2][1]-scaleArray[2][0])
-        coord_min = [scaleArray[0][0],scaleArray[1][1],scaleArray[2][2]]
+        coord_min = [scaleArray[0][0],scaleArray[1][0],scaleArray[2][0]]
     else:
         print("don't yet know how to deal with data of shape"+str(d.data.shape))
     
@@ -101,6 +104,85 @@ def tools_plot_inline(IT_num, plot_name,**kwargs):
         elif 'prof' in plot_name:
             plot_1D(img[0],img[1],xlabel=it.data.dims[dim_x],ylabel = dim_y, **kwargs)
 
+
+# friendly plot names (as used by tools_plot_inline / tools.export) mapped to
+# the raw ImageTool.get() keys, so the exporters below accept either spelling.
+_TOOLS_PLOT_ALIASES = {
+    'img_main': 'xy', 'img_v': 'zy', 'img_h': 'xz',
+    'prof_h': 'x',    'prof_v': 'y', 'prof_d': 'z',
+}
+
+
+def tools_get(IT_num, plot='img_main'):
+    """
+    Return one plot of a native pyimagetool ImageTool window with its scales
+    attached (the data + scales analogue of tools_plot_inline).
+
+    IT_num = imagetool window number
+    plot = friendly name ('img_main','img_v','img_h','prof_h','prof_v','prof_d')
+           or a raw ImageTool.get() key ('xy','zy','xz','x','y','z').
+
+    Returns a RegularDataArray for images (use .data / .axes / .dims) or an
+    (x, y) tuple for line profiles.
+    """
+    key = _TOOLS_PLOT_ALIASES.get(plot, plot)
+    return tools.obj(IT_num).get(key)
+
+
+def tools_save(IT_num, path, plot='img_main'):
+    """
+    Save one plot of a native ImageTool window - data + scales together - to a
+    .npz archive, so a 2-D plot round-trips without the GUI.
+
+    IT_num = imagetool window number
+    path = output path ('.npz' appended if missing)
+    plot = see tools_get() for valid names (default 'img_main').
+           Pass 'cube' to save the whole processed cube instead of one plot
+           (equivalent to tools_save_cube, which also records the transforms).
+
+    File layout (see save_ra): 'data', 'axis0'..'axisN', 'dims'. Reload with:
+        d = np.load(path); img = d['data']; x = d['axis0']; y = d['axis1']
+    """
+    if _TOOLS_PLOT_ALIASES.get(plot, plot) == 'cube':
+        return tools_save_cube(IT_num, path)
+    return save_ra(tools_get(IT_num, plot), path)
+
+
+def tools_get_cube(IT_num):
+    """
+    Return the WHOLE processed cube of an ImageTool window - every transform
+    applied (downsample, normalize, rotate, offset, axis order) - as a
+    RegularDataArray in display axis order.
+
+    Contrast with tools_get(), which returns a single 2-D image or 1-D profile.
+
+    IT_num = imagetool window number
+
+    Use .data / .axes / .dims; it is a copy, so editing it will not disturb the
+    window. tools.obj(IT_num).transform_info() reports which transforms are on.
+    """
+    return tools.obj(IT_num).get_cube()
+
+
+def tools_save_cube(IT_num, path):
+    """
+    Save the WHOLE processed cube of an ImageTool window - every transform
+    applied - to a .npz archive, together with its coordinate scales and a
+    record of the transform pipeline.
+
+    IT_num = imagetool window number
+    path = output path ('.npz' appended if missing)
+
+    File layout: 'data' (N-d), 'axis0'..'axisN-1', 'dims', 'transforms'
+    (a JSON string). Reload with:
+        d = np.load(path)
+        cube = d['data']; dims = d['dims']
+        axes = [d['axis%d' % i] for i in range(cube.ndim)]
+        import json; how = json.loads(str(d['transforms']))
+    """
+    written = tools.obj(IT_num).export_cube(path)
+    print('saved ' + written)
+    return written
 
 
 class Plot_IT:

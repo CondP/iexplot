@@ -315,8 +315,8 @@ class Plot_EA:
         
         #mda scan
         if len(scanNumlist)==1:
-            stack_scale = np.concatenate((stack_scale,self.mda[scanNum].posy[0].data))
-            stack_unit =self.mda[scanNum].posy[0].pv[1]
+            stack_scale = np.concatenate((stack_scale,self.mda[scanNumlist[0]].posy[0].data))
+            stack_unit =self.mda[scanNumlist[0]].posy[0].pv[1]
         else:
             stack_unit = None
 
