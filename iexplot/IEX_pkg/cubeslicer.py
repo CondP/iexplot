@@ -200,6 +200,51 @@ def _rotate_symmetrize(cube, angle_deg, fold, center):
                             dims=cube.dims, name=cube.name)
 
 
+def _path_zero_offset(pts):
+    """Arc-length along a polyline where the closest point to (0, 0) sits.
+
+    pts = (N, 2) array of (x, y) vertices in the cube's in-plane data coords.
+
+    For a single segment (2 vertices) the segment is treated as an infinite
+    line, so the closest point to (0, 0) is the orthogonal projection of the
+    origin onto that line -- whether or not it falls inside the drawn cut.
+    For a multi-segment polyline, the first segment extends backward as a ray,
+    the last extends forward as a ray, and interior segments stay bounded; the
+    point on this extended path closest to (0, 0) sets the zero of the path
+    axis.
+
+    Returns s_zero in physical arc-length units measured from pts[0] (may be
+    < 0 or > total length). The path coordinate at arc-length s is s - s_zero.
+    """
+    pts = np.asarray(pts, float)
+    diffs = np.diff(pts, axis=0)
+    seg_len = np.hypot(diffs[:, 0], diffs[:, 1])
+    cum_len = np.concatenate([[0.0], np.cumsum(seg_len)])
+
+    nonzero = np.flatnonzero(seg_len > 0)
+    if nonzero.size == 0:
+        return 0.0
+    first_i, last_i = int(nonzero[0]), int(nonzero[-1])
+
+    best_d2 = np.inf
+    best_s = 0.0
+    for i in nonzero:
+        p0 = pts[i]
+        L = float(seg_len[i])
+        u = diffs[i] / L
+        t = -float(np.dot(p0, u))
+        if i != first_i:
+            t = max(0.0, t)
+        if i != last_i:
+            t = min(L, t)
+        q = p0 + t * u
+        d2 = float(np.dot(q, q))
+        if d2 < best_d2:
+            best_d2 = d2
+            best_s = float(cum_len[i]) + t
+    return best_s
+
+
 # ---------------------------------------------------------------------------
 # CubeSlicer - the standalone window
 # ---------------------------------------------------------------------------
@@ -222,6 +267,10 @@ class CubeSlicer(QtWidgets.QWidget):
         self._map_levels = (0.0, 1.0)
         self._roi = None
         self._roi_proxy = None
+        self._syncing_handles = False
+        self._last_pts = []
+        self._handle_marker = None
+        self._handle_labels = []
         # last-computed views, kept as RegularDataArrays (data + scales) so they
         # can be exported via get_map() / get_cut() / save()
         self._map_ra = None             # current constant-energy map
@@ -388,12 +437,73 @@ class CubeSlicer(QtWidgets.QWidget):
         _apply_cmap(self._map_img, self._cmap_combo.currentText(),
                     self._gamma_spin.value())
         self._map_plot.addItem(self._map_img)
+        self._handle_marker = pg.ScatterPlotItem(
+            size=14, pen=pg.mkPen('y', width=2), brush=pg.mkBrush(None),
+            symbol='o')
+        self._handle_marker.setZValue(20)
+        self._handle_marker.setAcceptedMouseButtons(QtCore.Qt.NoButton)
+        self._map_plot.addItem(self._handle_marker)
         left_lay.addWidget(self._map_plot, 1)
+        self._map_cursor_label = QtWidgets.QLabel('cursor: -')
+        left_lay.addWidget(self._map_cursor_label)
+        self._map_mouse_proxy = pg.SignalProxy(
+            self._map_plot.scene().sigMouseMoved, rateLimit=30,
+            slot=self._map_mouse_moved)
+        _map_vb_menu = self._map_plot.getPlotItem().vb.menu
+        _map_vb_menu.addSeparator()
+        self._map_nb_action = _map_vb_menu.addAction('Plot in Notebook')
+        self._map_nb_action.triggered.connect(
+            lambda _checked=False: self.plot_in_notebook('map'))
 
-        # ---- right: energy-vs-path cut ----
+        # ---- right: path handle controls + energy-vs-path cut ----
         right = QtWidgets.QWidget()
         right_lay = QtWidgets.QVBoxLayout(right)
         right_lay.setContentsMargins(4, 4, 4, 4)
+
+        hgrp = QtWidgets.QGroupBox('path handles')
+        hgrid = QtWidgets.QGridLayout(hgrp)
+
+        hgrid.addWidget(QtWidgets.QLabel('handle'), 0, 0)
+        self._handle_combo = QtWidgets.QComboBox()
+        self._handle_combo.setToolTip(
+            'Select a path handle (numbered on the map) to inspect or edit '
+            'its exact coordinates')
+        self._handle_combo.currentIndexChanged.connect(
+            self._handle_selection_changed)
+        hgrid.addWidget(self._handle_combo, 0, 1)
+
+        self._handle_add_btn = QtWidgets.QPushButton('add')
+        self._handle_add_btn.setToolTip(
+            'Insert a new handle along the path (at the midpoint of the '
+            'adjacent segment)')
+        self._handle_add_btn.clicked.connect(self._add_handle)
+        hgrid.addWidget(self._handle_add_btn, 0, 2)
+
+        self._handle_del_btn = QtWidgets.QPushButton('remove')
+        self._handle_del_btn.setToolTip(
+            'Remove the selected handle (at least 2 handles are required)')
+        self._handle_del_btn.clicked.connect(self._remove_handle)
+        hgrid.addWidget(self._handle_del_btn, 0, 3)
+
+        self._hx_label = QtWidgets.QLabel('x')
+        self._hy_label = QtWidgets.QLabel('y')
+        self._hx_spin = QtWidgets.QDoubleSpinBox()
+        self._hy_spin = QtWidgets.QDoubleSpinBox()
+        for sb, tip in ((self._hx_spin, 'horizontal'),
+                        (self._hy_spin, 'vertical')):
+            sb.setDecimals(4)
+            sb.setRange(-1.0e9, 1.0e9)
+            sb.setKeyboardTracking(False)
+            sb.setToolTip(
+                'Exact %s coordinate of the selected handle (press Enter to '
+                'apply)' % tip)
+            sb.valueChanged.connect(self._handle_spin_changed)
+        hgrid.addWidget(self._hx_label, 1, 0)
+        hgrid.addWidget(self._hx_spin, 1, 1)
+        hgrid.addWidget(self._hy_label, 1, 2)
+        hgrid.addWidget(self._hy_spin, 1, 3)
+
+        right_lay.addWidget(hgrp)
         right_lay.addWidget(QtWidgets.QLabel('energy vs. path'))
         self._cut_plot = pg.PlotWidget()
         self._cut_plot.setAspectLocked(False)
@@ -405,6 +515,16 @@ class CubeSlicer(QtWidgets.QWidget):
                                       pen=pg.mkPen('w', style=QtCore.Qt.DashLine))
         self._cut_plot.addItem(self._eline)
         right_lay.addWidget(self._cut_plot, 1)
+        self._cut_cursor_label = QtWidgets.QLabel('cursor: -')
+        right_lay.addWidget(self._cut_cursor_label)
+        self._cut_mouse_proxy = pg.SignalProxy(
+            self._cut_plot.scene().sigMouseMoved, rateLimit=30,
+            slot=self._cut_mouse_moved)
+        _cut_vb_menu = self._cut_plot.getPlotItem().vb.menu
+        _cut_vb_menu.addSeparator()
+        self._cut_nb_action = _cut_vb_menu.addAction('Plot in Notebook')
+        self._cut_nb_action.triggered.connect(
+            lambda _checked=False: self.plot_in_notebook('cut'))
 
         # ---- splitter: left half / right half ----
         splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
@@ -464,6 +584,8 @@ class CubeSlicer(QtWidgets.QWidget):
         # axis labels
         self._map_plot.setLabel('bottom', self._cube.dims[2])
         self._map_plot.setLabel('left', self._cube.dims[1])
+        self._hx_label.setText(str(self._cube.dims[2]))
+        self._hy_label.setText(str(self._cube.dims[1]))
         self._cut_plot.setLabel('bottom', 'path')
         self._cut_plot.setLabel('left', self._cube.dims[0])
 
@@ -506,6 +628,11 @@ class CubeSlicer(QtWidgets.QWidget):
             sb.blockSignals(True)
             sb.setRange(min(lo, hi) - span, max(lo, hi) + span)
             sb.setSingleStep(span / 100.0 if span else 1.0)
+            sb.blockSignals(False)
+        for sb, (lo, hi) in zip((self._hy_spin, self._hx_spin), lims):
+            span = abs(hi - lo)
+            sb.blockSignals(True)
+            sb.setSingleStep(span / 100.0 if span else 0.01)
             sb.blockSignals(False)
         if force or not self._centre_init:
             for sb, (lo, hi) in zip((self._c1_spin, self._c2_spin), lims):
@@ -570,6 +697,55 @@ class CubeSlicer(QtWidgets.QWidget):
             return
         self._update_map()         # cut is energy-independent; map only
 
+    # -- live mouse coordinate readout --------------------------------------
+    def _sample_ra(self, ra, x, y):
+        """Return nearest pixel value at data coords (x=axis1, y=axis0), or None."""
+        if ra is None:
+            return None
+        d0, d1 = float(ra.delta[0]), float(ra.delta[1])
+        if d0 == 0 or d1 == 0:
+            return None
+        i0 = int(round((y - float(ra.coord_min[0])) / d0))
+        i1 = int(round((x - float(ra.coord_min[1])) / d1))
+        n0, n1 = ra.data.shape
+        if 0 <= i0 < n0 and 0 <= i1 < n1:
+            v = float(ra.data[i0, i1])
+            return v if np.isfinite(v) else None
+        return None
+
+    def _map_mouse_moved(self, evt):
+        if self._cube is None:
+            return
+        pos = evt[0] if isinstance(evt, (tuple, list)) else evt
+        vb = self._map_plot.getViewBox()
+        if not vb.sceneBoundingRect().contains(pos):
+            self._map_cursor_label.setText('cursor: -')
+            return
+        pt = vb.mapSceneToView(pos)
+        x, y = float(pt.x()), float(pt.y())
+        txt = '%s = %.4f,  %s = %.4f' % (self._cube.dims[2], x,
+                                         self._cube.dims[1], y)
+        val = self._sample_ra(self._map_ra, x, y)
+        if val is not None:
+            txt += '   |   val = %.4g' % val
+        self._map_cursor_label.setText(txt)
+
+    def _cut_mouse_moved(self, evt):
+        if self._cube is None:
+            return
+        pos = evt[0] if isinstance(evt, (tuple, list)) else evt
+        vb = self._cut_plot.getViewBox()
+        if not vb.sceneBoundingRect().contains(pos):
+            self._cut_cursor_label.setText('cursor: -')
+            return
+        pt = vb.mapSceneToView(pos)
+        x, y = float(pt.x()), float(pt.y())
+        txt = 'path = %.4f,  %s = %.4f' % (x, self._cube.dims[0], y)
+        val = self._sample_ra(self._cut_ra, x, y)
+        if val is not None:
+            txt += '   |   val = %.4g' % val
+        self._cut_cursor_label.setText(txt)
+
     # -- the drawable path (poly-line ROI) ----------------------------------
     def _make_roi(self):
         if self._roi is not None:
@@ -596,6 +772,9 @@ class CubeSlicer(QtWidgets.QWidget):
         # throttle recompute while dragging
         self._roi_proxy = pg.SignalProxy(self._roi.sigRegionChanged,
                                          rateLimit=20, slot=self._update_cut)
+        self._roi.sigRegionChangeFinished.connect(self._update_cut)
+        self._last_pts = []
+        self._sync_handle_ui()
 
     def _path_points(self):
         """Return the ROI vertices as (x, y) in data coordinates."""
@@ -603,10 +782,212 @@ class CubeSlicer(QtWidgets.QWidget):
         base = self._roi.pos()
         return [(base.x() + p.x(), base.y() + p.y()) for p in st['points']]
 
+    def get_path(self):
+        """Return the current path handle coordinates as a list of (x, y) tuples."""
+        if self._roi is None:
+            return []
+        return [(float(x), float(y)) for x, y in self._path_points()]
+
+    def set_path(self, points):
+        """Set all path handle locations from a sequence of (x, y) coordinates.
+
+        points = iterable of at least 2 (x, y) pairs in data coordinates
+                 (x = map bottom axis, y = map left axis).
+        """
+        pts = [(float(p[0]), float(p[1])) for p in points]
+        if len(pts) < 2:
+            raise ValueError('Path requires at least 2 handles (got %d)' % len(pts))
+        if self._roi is None:
+            return
+        self._roi.blockSignals(True)
+        try:
+            self._roi.setPos((0.0, 0.0), update=False)
+            self._roi.setPoints(pts)
+        finally:
+            self._roi.blockSignals(False)
+        self._last_pts = list(pts)
+        self._update_cut()
+
+    def set_handle(self, index, x, y):
+        """Move a single path handle to exact (x, y) data coordinates.
+
+        index = 0-based handle index (negative indices count from the end).
+        x, y  = target coordinates on the map bottom (axis 2) and left (axis 1).
+        """
+        if self._roi is None:
+            return
+        handles = self._roi.getHandles()
+        n = len(handles)
+        if index < 0:
+            index += n
+        if not (0 <= index < n):
+            raise IndexError('Handle index %d out of range (0..%d)' % (index, n - 1))
+        self._roi.blockSignals(True)
+        try:
+            self._roi.movePoint(handles[index], pg.Point(float(x), float(y)),
+                                finish=True, coords='parent')
+        finally:
+            self._roi.blockSignals(False)
+        self._last_pts = self._path_points()
+        self._handle_combo.blockSignals(True)
+        if 0 <= index < self._handle_combo.count():
+            self._handle_combo.setCurrentIndex(index)
+        self._handle_combo.blockSignals(False)
+        self._update_cut()
+
+    def _sync_handle_ui(self):
+        """Keep the handle selector, x/y spinboxes and map markers in sync with the ROI."""
+        if self._roi is None or self._syncing_handles:
+            return
+        self._syncing_handles = True
+        try:
+            pts = self._path_points()
+            n = len(pts)
+            prev = self._last_pts
+            cur = self._handle_combo.currentIndex()
+
+            # If the user dragged a single handle on the map, auto-select it
+            if n == len(prev) and n > 0:
+                moved = [i for i in range(n)
+                         if np.hypot(pts[i][0] - prev[i][0],
+                                     pts[i][1] - prev[i][1]) > 1e-12]
+                if len(moved) == 1:
+                    cur = moved[0]
+            elif n == len(prev) + 1 and len(prev) > 0:
+                # A handle was inserted via clicking a segment; pick the new one
+                inserted = n - 1
+                for i in range(len(prev)):
+                    if np.hypot(pts[i][0] - prev[i][0],
+                                pts[i][1] - prev[i][1]) > 1e-12:
+                        inserted = i
+                        break
+                cur = inserted
+
+            self._last_pts = list(pts)
+
+            if cur < 0 or cur >= n:
+                cur = max(0, min(cur, n - 1))
+
+            self._handle_combo.blockSignals(True)
+            if self._handle_combo.count() != n:
+                self._handle_combo.clear()
+                for i in range(n):
+                    self._handle_combo.addItem('#%d' % i)
+            if n > 0:
+                self._handle_combo.setCurrentIndex(cur)
+            self._handle_combo.blockSignals(False)
+
+            self._handle_del_btn.setEnabled(n > 2)
+            self._hx_spin.setEnabled(n > 0)
+            self._hy_spin.setEnabled(n > 0)
+
+            if n > 0:
+                x, y = pts[cur]
+                self._hx_spin.blockSignals(True)
+                self._hy_spin.blockSignals(True)
+                self._hx_spin.setValue(float(x))
+                self._hy_spin.setValue(float(y))
+                self._hx_spin.blockSignals(False)
+                self._hy_spin.blockSignals(False)
+
+            self._update_handle_overlays(pts, cur)
+        finally:
+            self._syncing_handles = False
+
+    def _update_handle_overlays(self, pts, selected):
+        """Highlight the selected handle and label handle indices on the map."""
+        if self._handle_marker is not None:
+            if pts and 0 <= selected < len(pts):
+                x, y = pts[selected]
+                self._handle_marker.setData([x], [y])
+            else:
+                self._handle_marker.setData([], [])
+
+        # reuse TextItems where possible to avoid churn while dragging
+        while len(self._handle_labels) > len(pts):
+            item = self._handle_labels.pop()
+            try:
+                self._map_plot.removeItem(item)
+            except Exception:
+                pass
+        while len(self._handle_labels) < len(pts):
+            idx = len(self._handle_labels)
+            lbl = pg.TextItem(str(idx), color='c', anchor=(0.0, 1.0))
+            lbl.setZValue(21)
+            lbl.setAcceptedMouseButtons(QtCore.Qt.NoButton)
+            self._map_plot.addItem(lbl)
+            self._handle_labels.append(lbl)
+        for i, (lbl, (x, y)) in enumerate(zip(self._handle_labels, pts)):
+            lbl.setText(str(i), color=('y' if i == selected else 'c'))
+            lbl.setPos(float(x), float(y))
+
+    def _handle_selection_changed(self, idx):
+        if self._syncing_handles or self._roi is None:
+            return
+        pts = self._path_points()
+        if not (0 <= idx < len(pts)):
+            return
+        self._syncing_handles = True
+        try:
+            x, y = pts[idx]
+            self._hx_spin.blockSignals(True)
+            self._hy_spin.blockSignals(True)
+            self._hx_spin.setValue(float(x))
+            self._hy_spin.setValue(float(y))
+            self._hx_spin.blockSignals(False)
+            self._hy_spin.blockSignals(False)
+            self._update_handle_overlays(pts, idx)
+        finally:
+            self._syncing_handles = False
+
+    def _handle_spin_changed(self, *args):
+        if self._syncing_handles or self._roi is None:
+            return
+        idx = self._handle_combo.currentIndex()
+        if idx < 0:
+            return
+        self.set_handle(idx, self._hx_spin.value(), self._hy_spin.value())
+
+    def _add_handle(self):
+        if self._roi is None:
+            return
+        pts = self._path_points()
+        if len(pts) < 2:
+            return
+        idx = self._handle_combo.currentIndex()
+        if idx < 0 or idx >= len(pts):
+            idx = len(pts) - 1
+        if idx < len(pts) - 1:
+            a, b = pts[idx], pts[idx + 1]
+            ins = idx + 1
+        else:
+            a, b = pts[idx - 1], pts[idx]
+            ins = idx
+        mid = (0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]))
+        pts.insert(ins, mid)
+        self.set_path(pts)
+        self._handle_combo.setCurrentIndex(ins)
+
+    def _remove_handle(self):
+        if self._roi is None:
+            return
+        pts = self._path_points()
+        if len(pts) <= 2:
+            return
+        idx = self._handle_combo.currentIndex()
+        if not (0 <= idx < len(pts)):
+            return
+        pts.pop(idx)
+        new_idx = min(idx, len(pts) - 1)
+        self.set_path(pts)
+        self._handle_combo.setCurrentIndex(new_idx)
+
     # -- the cut: stitch perpendicular (energy) slices along the path -------
     def _update_cut(self, *args):
         if self._roi is None or self._cube is None:
             return
+
+        self._sync_handle_ui()
 
         pts = np.asarray(self._path_points(), float)
         if pts.shape[0] < 2:
@@ -628,15 +1009,23 @@ class CubeSlicer(QtWidgets.QWidget):
             self._cut_img.clear()
             return
 
-        seg_phys = np.hypot(np.diff(cols) * d2, np.diff(rows) * d1)
+        seg_phys = np.hypot(np.diff(pts[:, 0]), np.diff(pts[:, 1]))
         cum_phys = np.concatenate([[0.0], np.cumsum(seg_phys)])
         total_phys = cum_phys[-1]
+        if total_phys <= 0:
+            self._cut_img.clear()
+            return
 
+        # sample uniformly in physical arc-length so every column has the same
+        # physical step dx, even on multi-segment paths when d1 != d2
         M = max(2, int(round(total_pix)) + 1)
-        t = np.linspace(0.0, total_pix, M)
-        col_s = np.interp(t, cum_pix, cols)
-        row_s = np.interp(t, cum_pix, rows)
-        arc = np.interp(t, cum_pix, cum_phys)
+        s = np.linspace(0.0, total_phys, M)
+        col_s = np.interp(s, cum_phys, cols)
+        row_s = np.interp(s, cum_phys, rows)
+
+        # anchor 0 on the path axis at the point closest to (0, 0) along the
+        # line (which may lie outside the drawn segment)
+        s_start = -_path_zero_offset(pts)
 
         n_e = c.data.shape[0]
         E = np.repeat(np.arange(n_e), M)
@@ -657,15 +1046,16 @@ class CubeSlicer(QtWidgets.QWidget):
         y0 = e[0] - de / 2.0
         h = de * n_e
         dx = total_phys / (M - 1) if M > 1 else total_phys
-        self._cut_img.setRect(QtCore.QRectF(-dx / 2.0, y0, total_phys + dx, h))
+        self._cut_img.setRect(
+            QtCore.QRectF(s_start - dx / 2.0, y0, total_phys + dx, h))
 
         # keep an exportable copy: data + scales for the band cut
-        # (rows = energy axis, cols = uniform arc-length 'path', same axes as
-        # the displayed image; path runs 0 -> total_phys in physical units)
+        # (rows = energy axis, cols = uniform physical distance 'path', same
+        # axes as the displayed image; 0 is at the point closest to (0, 0))
         self._cut_ra = RegularDataArray(
             cut,
             delta=(de, dx),
-            coord_min=(float(e[0]), 0.0),
+            coord_min=(float(e[0]), float(s_start)),
             dims=(c.dims[0], 'path'),
             name='cut')
 
@@ -686,8 +1076,9 @@ class CubeSlicer(QtWidgets.QWidget):
         Return the current energy-vs-path band cut as a RegularDataArray
         (data + axis scales bundled together).
 
-        rows = energy axis, cols = arc-length 'path' (physical units, 0 at the
-        start of the drawn line). Returns None until a valid path is drawn.
+        rows = energy axis, cols = physical distance 'path' (cube coordinate
+        units, 0 at the closest point to (0, 0) along the line). Returns None
+        until a valid path is drawn.
         """
         return self._cut_ra
 
@@ -756,6 +1147,84 @@ class CubeSlicer(QtWidgets.QWidget):
         print('saved ' + path)
         return path
 
+    def plot_in_notebook(self, which='cut', match_view=True, colorbar=True,
+                         notebook_path=None):
+        """Append a new code cell plotting the current `'map'` or `'cut'` into
+        the active Jupyter notebook (with pre-rendered PNG output and editable
+        Matplotlib code).
+        """
+        from pyimagetool.nbplot import send_2d_to_notebook
+
+        which = str(which).lower()
+        if which == 'map':
+            ra = self._map_ra
+            img_item = self._map_img
+            plot_widget = self._map_plot
+            label_widget = self._map_cursor_label
+        elif which == 'cut':
+            ra = self._cut_ra
+            img_item = self._cut_img
+            plot_widget = self._cut_plot
+            label_widget = self._cut_cursor_label
+        else:
+            raise ValueError("which must be 'cut' or 'map'")
+
+        if ra is None:
+            raise ValueError('no %s available yet' % which)
+
+        # CubeSlicer RegularDataArrays are row-major: axis 0 = y (rows), axis 1 = x (cols)
+        dy, dx = float(ra.delta[0]), float(ra.delta[1])
+        extent = [
+            float(ra.coord_min[1]) - dx / 2.0,
+            float(ra.coord_max[1]) + dx / 2.0,
+            float(ra.coord_min[0]) - dy / 2.0,
+            float(ra.coord_max[0]) + dy / 2.0,
+        ]
+        lut = getattr(img_item, 'lut', None)
+        levels = getattr(img_item, 'levels', None)
+        vb = plot_widget.getPlotItem().vb
+        pg_locked = vb.state.get('aspectLocked', False)
+        if pg_locked:
+            try:
+                pg_ratio = float(pg_locked)
+                aspect = (1.0 / pg_ratio) if pg_ratio > 0 else 'equal'
+            except Exception:
+                aspect = 'equal'
+        else:
+            aspect = 'auto'
+
+        prefix = getattr(self, 'name', None) or 'cubeslicer'
+        if which == 'map':
+            title = '%s (map: %s)' % (prefix, ra.name)
+        else:
+            pts = self.get_path()
+            if len(pts) == 2:
+                title = '%s (cut: (%.3g, %.3g) -> (%.3g, %.3g))' % (
+                    prefix, pts[0][0], pts[0][1], pts[1][0], pts[1][1])
+            else:
+                title = '%s (cut, %d handles)' % (prefix, len(pts))
+
+        view_range = vb.viewRange() if match_view else None
+        res = send_2d_to_notebook(
+            np.asarray(ra.data, float),
+            ra.axes[1],
+            ra.axes[0],
+            extent,
+            lut=lut,
+            levels=levels,
+            xlabel=str(ra.dims[1]),
+            ylabel=str(ra.dims[0]),
+            title=title,
+            aspect=aspect,
+            view_range=view_range,
+            colorbar=colorbar,
+            source='%s (%s)' % (prefix, which),
+            ra=ra,
+            notebook_path=notebook_path,
+        )
+        label_widget.setText(res['message'])
+        return res
+
 
 # ---------------------------------------------------------------------------
 # CubeSlicer_container - mirrors supertools' SuperTool_container
@@ -800,6 +1269,23 @@ class CubeSlicer_container:
     def save(self, num, path, which='cut'):
         """Save slicer `num`'s view(s) to a .npz (see CubeSlicer.save)."""
         return self.obj(num).save(path, which=which)
+
+    def get_path(self, num):
+        """Return slicer `num`'s path handles as a list of (x, y) tuples."""
+        return self.obj(num).get_path()
+
+    def set_path(self, num, points):
+        """Set all path handles on slicer `num` from a list of (x, y) tuples."""
+        return self.obj(num).set_path(points)
+
+    def set_handle(self, num, index, x, y):
+        """Move handle `index` on slicer `num` to exact (x, y) coordinates."""
+        return self.obj(num).set_handle(index, x, y)
+
+    def plot_in_notebook(self, num, which='cut', **kwargs):
+        """Append a new code cell plotting slicer `num`'s `'cut'` or `'map'`
+        into the active Jupyter notebook."""
+        return self.obj(num).plot_in_notebook(which=which, **kwargs)
 
     def _next(self):
         v_array = np.empty(0)
