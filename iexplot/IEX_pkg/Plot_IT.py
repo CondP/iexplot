@@ -5,11 +5,10 @@ from matplotlib.colors import ListedColormap
 from iexplot.plotting import plot_1D, plot_2D, plot_dimage
 from iexplot.utilities import _shortlist
 
-from pyimagetool import tools, RegularDataArray
+from pyimagetool import tools, RegularDataArray, cubeslicer
 import pyimagetool.cmaps.CMap
 
 from iexplot.IEX_pkg.supertools import supertools, save_ra
-from iexplot.IEX_pkg.cubeslicer import cubeslicer
 
 
 

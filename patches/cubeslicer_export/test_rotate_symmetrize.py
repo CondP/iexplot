@@ -4,7 +4,7 @@ import numpy as np
 from pyqtgraph.Qt import QtWidgets
 app = QtWidgets.QApplication([])
 from pyimagetool import RegularDataArray
-from iexplot.IEX_pkg.cubeslicer import _rotate_symmetrize, _cmap_names, CubeSlicer
+from pyimagetool.cubeslicer import _rotate_symmetrize, _cmap_names, CubeSlicer
 
 # symmetric grid centred on 0 so rotation about the origin is exact
 n = 81

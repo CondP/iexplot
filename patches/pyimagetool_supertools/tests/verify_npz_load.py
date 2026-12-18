@@ -9,7 +9,7 @@ from pyqtgraph.Qt import QtWidgets
 app = QtWidgets.QApplication([])
 from pyimagetool import RegularDataArray, ra_from_npz, tools
 from pyimagetool.ImageTool import ImageTool
-from iexplot.IEX_pkg.cubeslicer import cubeslicer, CubeSlicer
+from pyimagetool.cubeslicer import cubeslicer, CubeSlicer
 
 tmp = tempfile.mkdtemp()
 src = RegularDataArray(np.random.RandomState(0).rand(20, 16, 10),

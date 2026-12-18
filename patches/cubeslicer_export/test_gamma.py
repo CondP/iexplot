@@ -4,7 +4,7 @@ import numpy as np
 from pyqtgraph.Qt import QtWidgets
 app = QtWidgets.QApplication([])
 from pyimagetool import RegularDataArray
-from iexplot.IEX_pkg.cubeslicer import CubeSlicer, _gamma_lut
+from pyimagetool.cubeslicer import CubeSlicer, _gamma_lut
 
 n = 25
 ax = np.linspace(-1.0, 1.0, n)

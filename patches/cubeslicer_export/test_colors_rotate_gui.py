@@ -4,7 +4,7 @@ import numpy as np
 from pyqtgraph.Qt import QtWidgets
 app = QtWidgets.QApplication([])
 from pyimagetool import RegularDataArray
-from iexplot.IEX_pkg.cubeslicer import CubeSlicer
+from pyimagetool.cubeslicer import CubeSlicer
 
 # k-cube with a single lobe, so symmetrization is visible
 n = 41

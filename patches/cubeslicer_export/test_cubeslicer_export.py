@@ -4,7 +4,7 @@ import numpy as np
 from pyqtgraph.Qt import QtWidgets
 app = QtWidgets.QApplication([])
 from pyimagetool import RegularDataArray
-from iexplot.IEX_pkg.cubeslicer import CubeSlicer, cubeslicer
+from pyimagetool.cubeslicer import CubeSlicer, cubeslicer
 
 nx, ny, nz = 24, 18, 12
 ra = RegularDataArray(np.random.RandomState(0).rand(nx, ny, nz),
